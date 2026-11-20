@@ -20,6 +20,7 @@ pytest>=7.4.0               # * Testing framework
 pytest-cov>=4.1.0           # * Coverage plugin for pytest
 pytest-xdist>=3.3.0         # * Distributed testing plugin
 pytest-mock>=3.11.0         # * Mock object library integration
+pytest-qt>=4.5.0            # * Qt fixtures for the GUI test suite
 
 # ! Documentation (optional)
 sphinx>=7.1.0               # * Documentation generator

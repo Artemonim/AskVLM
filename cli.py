@@ -46,6 +46,8 @@ from core.stt_pool.keys import (
     normalize_priority,
 )
 from core.stt_pool.queue import MAX_PARALLEL_LIMIT
+from core.stt_pool.socket_client import run_socket_client
+from core.stt_pool.socket_protocol import ENV_SOCKET
 from core.stt_providers import (
     STT_PROVIDER_CHOICES,
     STT_PROVIDER_WHISPER,
@@ -1556,6 +1558,13 @@ def _batch_exit_code(outcomes: Sequence[InputOutcome]) -> int:
     return 0
 
 
+def _check_socket_mode(*, local: bool) -> None:
+    """Reject one-shot ML execution when a shared socket is configured."""
+    if local and ENV_SOCKET in os.environ:
+        msg = f"Local execution (--no-daemon) is incompatible with {ENV_SOCKET}."
+        raise typer.BadParameter(msg)
+
+
 def _run_client_checked(
     request: ClientRequest, *, on_outcome: OutcomeFn | None = None
 ) -> ClientOutcome:
@@ -1574,6 +1583,10 @@ def _run_client_checked(
 
     """
     try:
+        if ENV_SOCKET in os.environ:
+            return run_socket_client(
+                request, os.environ[ENV_SOCKET], on_outcome=on_outcome
+            )
         return run_client(request, on_outcome=on_outcome)
     except ValueError as exc:
         raise typer.BadParameter(str(exc)) from exc
@@ -2243,6 +2256,7 @@ def external_transcribe(  # noqa: PLR0913
     (its JSON document with --format json); several inputs print one JSON line
     per input. ``--no-daemon`` runs the legacy in-process flow for one input.
     """
+    _check_socket_mode(local=no_daemon or _internal_child_mode)
     if not stdout and output_file is None and output_dir is None:
         msg = "Either keep --stdout enabled or provide --output-file or --output-dir."
         raise typer.BadParameter(msg)
@@ -2551,6 +2565,7 @@ def external_diarize(  # noqa: PLR0913 - one argument per CLI option
     result}. Exit codes: 0 success, 1 failure, 2 usage error, 10 client
     timeout, 11 supervisor unavailable.
     """
+    _check_socket_mode(local=no_daemon)
     if not stdout and output_file is None and output_dir is None:
         msg = "Either keep --stdout enabled or provide --output-file or --output-dir."
         raise typer.BadParameter(msg)

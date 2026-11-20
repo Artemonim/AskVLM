@@ -19,6 +19,9 @@ Environment=ASKVLM_STT_POOL_CONFIG=/etc/askvlm/stt_pool.json
 Environment=ASKVLM_CACHE_DIR=/var/cache/askvlm
 EnvironmentFile=-/etc/askvlm/external-transcriber.env
 ExecStart=/srv/askvlm/.venv/bin/python -X utf8 /srv/askvlm/cli.py external-transcribe-daemon
+# * The optional socket is 0660; its parent permits traversal by client profiles.
+RuntimeDirectory=askvlm-transcriber
+RuntimeDirectoryMode=0755
 UMask=0077
 Restart=on-failure
 RestartSec=5

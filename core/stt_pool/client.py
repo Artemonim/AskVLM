@@ -902,6 +902,8 @@ class _Call:
         paths: QueuePaths,
         *,
         deadline: float | None,
+        managed: bool,
+        check_active: Callable[[], None] | None,
         spawn: SpawnFn,
         clock: Callable[[], float],
         sleeper: Callable[[float], None],
@@ -921,7 +923,8 @@ class _Call:
         self._poll_interval_s = poll_interval_s
         self._start_timeout_s = start_timeout_s
         self._stale_after_s = stale_after_s
-        self._managed = is_supervisor_managed()
+        self._managed = managed
+        self._check_active = check_active
         self._outcomes: dict[int, InputOutcome] = {}
         self._pending: dict[int, dict[JobKind, str]] = {}
         self._received: dict[int, dict[JobKind, InputOutcome]] = {}
@@ -1037,6 +1040,8 @@ class _Call:
             jobs: dict[JobKind, str] = {}
             failure: tuple[JobKind, InputStatus, str] | None = None
             for plan in fields.plans:
+                if self._check_active is not None:
+                    self._check_active()
                 submitted_at = max(self._clock(), last_submitted + _SUBMIT_SPACING_S)
                 last_submitted = submitted_at
                 job = JobRecord(
@@ -1207,6 +1212,8 @@ class _Call:
     def wait(self) -> None:
         """Poll results until every input is final or the call is abandoned."""
         while self._pending:
+            if self._check_active is not None:
+                self._check_active()
             self.collect_results()
             if not self._pending:
                 return
@@ -1287,6 +1294,8 @@ def run_client(  # noqa: PLR0913 - the keyword seams are the test and caller con
     request: ClientRequest,
     *,
     queue_root: Path | None = None,
+    managed: bool | None = None,
+    check_active: Callable[[], None] | None = None,
     spawn: SpawnFn | None = None,
     clock: Callable[[], float] = time.time,
     sleeper: Callable[[float], None] = time.sleep,
@@ -1304,6 +1313,9 @@ def run_client(  # noqa: PLR0913 - the keyword seams are the test and caller con
         queue_root: Explicit queue root; ``None`` resolves it through
             :func:`~core.stt_pool.queue.resolve_queue_root` (the
             ``ASKVLM_EXTERNAL_QUEUE_DIR`` environment variable is honored).
+        managed: Explicitly leave lifecycle to the service manager, or read the
+            usual environment setting when omitted.
+        check_active: Raise to cancel this connection's outstanding jobs.
         spawn: Starts a supervisor for a queue; defaults to
             :func:`spawn_supervisor`. Never called when
             ``ASKVLM_EXTERNAL_SUPERVISOR_MANAGED=1``.
@@ -1342,6 +1354,8 @@ def run_client(  # noqa: PLR0913 - the keyword seams are the test and caller con
         fields,
         paths,
         deadline=deadline,
+        managed=is_supervisor_managed() if managed is None else managed,
+        check_active=check_active,
         spawn=spawn if spawn is not None else spawn_supervisor,
         clock=clock,
         sleeper=sleeper,

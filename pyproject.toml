@@ -40,6 +40,7 @@ dev = [
     "pytest-cov>=4.1.0",
     "pytest-xdist>=3.3.0",
     "pytest-mock>=3.11.0",
+    "pytest-qt>=4.5.0",
     "types-tqdm>=4.66.0",
     "types-requests>=2.31.0",
     "pip-audit>=2.6.0",

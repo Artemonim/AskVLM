@@ -102,6 +102,8 @@ from core.stt_pool.scheduler import (
     service_seconds,
     threads_for,
 )
+from core.stt_pool.socket_access import configured_access, prepare_queue
+from core.stt_pool.socket_server import serve_socket
 from core.stt_pool.sysprobe import (
     find_nvidia_smi,
     hardware_fingerprint,
@@ -121,6 +123,8 @@ if TYPE_CHECKING:
     from core.stt_pool.procs import WorkerLaunch
     from core.stt_pool.queue import ResultStatus
     from core.stt_pool.scheduler import Action, Reservation, Spawn, WorkerState
+    from core.stt_pool.socket_access import SocketAccess
+    from core.stt_pool.socket_server import SocketServer
     from core.stt_pool.sysprobe import CommitInfo, GpuSnapshot
     from core.temp_gc import TempGcSummary
 
@@ -272,6 +276,13 @@ def run_supervisor(
     """
     opts = options if options is not None else SupervisorOptions()
     paths = QueuePaths(resolve_queue_root(queue_root))
+    try:
+        access = configured_access()
+        if access is not None:
+            prepare_queue(paths)
+    except (OSError, ValueError):
+        logger.exception("invalid shared transcription service configuration")
+        return 1
     paths.ensure()
     lock = SupervisorLock(paths)
     if not lock.try_acquire():
@@ -285,7 +296,7 @@ def run_supervisor(
             opts,
             stop_event if stop_event is not None else threading.Event(),
         )
-        return supervisor.run()
+        return supervisor.run(access)
     finally:
         lock.release()
         _detach_log(attached)
@@ -964,7 +975,7 @@ class _Supervisor:
 
     # * Run.
 
-    def run(self) -> int:
+    def run(self, access: SocketAccess | None = None) -> int:
         """Start, serve until idle or stopped, and always clean up.
 
         Returns:
@@ -972,9 +983,13 @@ class _Supervisor:
 
         """
         try:
-            self._write_heartbeat("starting")
-            self._startup()
-            self._serve()
+            with serve_socket(access, self._paths) as listener:
+                self._write_heartbeat("starting")
+                self._startup()
+                self._serve(listener)
+            if self._stop_event.is_set():
+                logger.info("stop requested; stopping %d worker(s)", len(self._workers))
+                self._shutdown_workers()
         except Exception:
             logger.exception(
                 "supervisor ended by an unexpected error: root=%s instance_id=%s",
@@ -1022,12 +1037,14 @@ class _Supervisor:
         self._next_purge = time.monotonic() + self._options.purge_interval_s
         self._write_heartbeat("running")
 
-    def _serve(self) -> None:
+    def _serve(self, listener: SocketServer | None) -> None:
         """Run ticks until the stop event or the idle linger ends the run."""
         while not self._stop_event.is_set():
             self._pump_events(self._options.tick_s)
             if self._stop_event.is_set():
                 break
+            if listener is not None:
+                listener.accept()
             now = self._clock()
             self._tick(now)
             if self._idle_exit_due(now):
@@ -1039,8 +1056,6 @@ class _Supervisor:
                     self._config.lifecycle.supervisor_linger_s,
                 )
                 return
-        logger.info("stop requested; stopping %d worker(s)", len(self._workers))
-        self._shutdown_workers()
 
     def _tick(self, now: float) -> None:
         """Retry results, scan, keep house, plan, save estimates, beat the heart."""
