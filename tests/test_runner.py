@@ -10,11 +10,13 @@ import subprocess
 import sys
 import tomllib
 from pathlib import Path
+from typing import Any
 
 import pytest
 from _pytest.mark.expression import Expression
+from packaging.requirements import Requirement
 
-from build import TOOLS, LocalCI, parse_test_workers
+from build import TOOLS, LocalCI, main, parse_test_workers
 
 _ROOT = Path(__file__).resolve().parents[1]
 
@@ -108,6 +110,133 @@ def test_default_worker_limit_stays_bounded() -> None:
         options[index + 1] for index, value in enumerate(options) if value == "-n"
     ]
     assert worker_options == ["3"]
+
+
+def test_pyside6_is_an_optional_gui_dependency() -> None:
+    """Catch base installs pulling Qt or the GUI extra omitting its toolkit."""
+    with (_ROOT / "pyproject.toml").open("rb") as config_file:
+        project = tomllib.load(config_file)["project"]
+    base = {Requirement(spec).name.lower() for spec in project["dependencies"]}
+    gui = {
+        Requirement(spec).name.lower()
+        for spec in project["optional-dependencies"]["gui"]
+    }
+    assert "pyside6" not in base
+    assert "pyside6" in gui
+
+
+def _run_ci_report(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    arguments: list[str],
+    *,
+    dirty: bool = False,
+    switch_revision: bool = False,
+) -> dict[str, Any]:
+    """Run the real build entry point with substituted Git and tool processes."""
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("ASKVLM_CACHE_DIR", str(tmp_path / "model-cache"))
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "build.py",
+            "--skip-launch",
+            "--no-fix",
+            "--json",
+            "--fast",
+            "--cli",
+            *arguments,
+        ],
+    )
+
+    revision = f"{'1' * 40} {'2' * 40}\n"
+
+    def complete_process(
+        command: list[str], **_kwargs: object
+    ) -> subprocess.CompletedProcess[str]:
+        """Supply Git and passing stage results at the subprocess boundary."""
+        nonlocal revision
+        stdout = ""
+        if command[0] == "git" and "show" in command:
+            stdout = revision
+        elif command[0] == "git" and "status" in command:
+            stdout = " M core/example.py\n" if dirty else ""
+        elif command[1:3] == ["-m", "pytest"] and switch_revision:
+            revision = f"{'3' * 40} {'4' * 40}\n"
+        elif command[1:3] == ["-m", "bandit"]:
+            stdout = '{"results": []}'
+        return subprocess.CompletedProcess(command, 0, stdout=stdout, stderr="")
+
+    monkeypatch.setattr(subprocess, "run", complete_process)
+    with pytest.raises(SystemExit) as outcome:
+        main()
+
+    assert outcome.value.code == 0
+    report_path = tmp_path / ".ci_cache" / "report.json"
+    return json.loads(report_path.read_text(encoding="utf-8"))
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize(
+    ("arguments", "dirty", "switch_revision", "scope", "passed"),
+    [
+        pytest.param(
+            ["--tool", "compile"], False, False, "partial", False, id="one-tool"
+        ),
+        pytest.param(
+            ["--path", "."], False, False, "partial", False, id="selected-path"
+        ),
+        pytest.param([], True, False, "full", False, id="dirty-worktree"),
+        pytest.param([], False, False, "full", True, id="clean-worktree"),
+        pytest.param(
+            [], False, True, "full", False, id="revision-switched-during-checks"
+        ),
+    ],
+)
+def test_ci_report_attests_only_complete_clean_checks(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    arguments: list[str],
+    *,
+    dirty: bool,
+    switch_revision: bool,
+    scope: str,
+    passed: bool,
+) -> None:
+    """Catch passing attestations for partial, dirty, or switched checkouts."""
+    report = _run_ci_report(
+        tmp_path, monkeypatch, arguments, dirty=dirty, switch_revision=switch_revision
+    )
+    assert report["schema_version"] == 1
+    assert report["profile"] == "fast-cli"
+    assert report["scope"] == scope
+    assert report["dirty"] is dirty
+    assert report["passed"] is passed
+
+
+@pytest.mark.integration
+def test_ci_report_fingerprint_is_independent_of_lockfile_line_endings(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Catch equivalent CRLF and LF checkouts getting different fingerprints."""
+
+    def fingerprint(workspace_name: str, contents: bytes) -> str:
+        """Read the CLI report for a checkout with these exact lockfile bytes."""
+        workspace = tmp_path / workspace_name
+        lockfile = workspace / "deploy" / "locks" / "client.lock.txt"
+        lockfile.parent.mkdir(parents=True)
+        lockfile.write_bytes(contents)
+        report = _run_ci_report(workspace, monkeypatch, [])
+        value = report["git"]["tested_content_fingerprint"]
+        assert isinstance(value, str)
+        assert value
+        return value
+
+    requirements = (b"packaging==24.1", b"six==1.17.0", b"")
+    lf = fingerprint("lf", b"\n".join(requirements))
+    assert fingerprint("crlf", b"\r\n".join(requirements)) == lf
+    assert fingerprint("changed-pin", b"packaging==24.2\nsix==1.17.0\n") != lf
 
 
 @pytest.mark.parametrize(

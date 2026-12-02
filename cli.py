@@ -45,6 +45,7 @@ from core.stt_pool.keys import (
     normalize_language,
     normalize_priority,
 )
+from core.stt_pool.protocol_probe import probe_socket
 from core.stt_pool.queue import MAX_PARALLEL_LIMIT
 from core.stt_pool.socket_client import run_socket_client
 from core.stt_pool.socket_protocol import ENV_SOCKET
@@ -2004,6 +2005,22 @@ def subtitle(
     finally:
         with contextlib.suppress(Exception):
             pipeline.close(aggressive=True)
+
+
+@app.command("external-probe")
+def external_probe(
+    endpoint: Annotated[
+        str | None,
+        typer.Option("--endpoint", envvar=ENV_SOCKET, help="Absolute Unix socket path."),
+    ] = None,
+) -> None:
+    """Report socket admission as JSON without submitting a job."""
+    result = probe_socket(endpoint or "")
+    typer.echo(json.dumps(result, ensure_ascii=True))
+    if not endpoint:
+        raise typer.Exit(code=2)
+    if result["status"] == "unavailable":
+        raise typer.Exit(code=EXTERNAL_TRANSCRIBE_UNAVAILABLE_EXIT)
 
 
 @app.command("external-transcribe")

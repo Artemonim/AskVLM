@@ -37,7 +37,7 @@ function Show-Help {
     Write-Host "  -SkipEnsureCUDA   Skip torch 2.10 CUDA repair (default: ensure)"
     Write-Host "  -Help             Show this help"
     Write-Host ""
-    Write-Host "Forwards to build.ps1, which by default ensures .[ml] and torch 2.10+CUDA." -ForegroundColor Yellow
+    Write-Host "Forwards to build.ps1, which by default ensures .[ml,gui] and torch 2.10+CUDA." -ForegroundColor Yellow
     Write-Host "Coverage gates: FAIL <65%, WARN <75% (applied post-pytest)" -ForegroundColor Yellow
     Write-Host ""
     Write-Host "Examples:"

@@ -31,16 +31,16 @@ See [PYTHON_SETUP.md](PYTHON_SETUP.md) for installing or selecting the right Pyt
 git clone <repository-url>
 cd AskVLM
 
-# Core dependencies
+# * Thin CLI client
 pip install -e .
 
-# ML dependencies (transcription, diarization, LLM, GigaAM CTC)
-pip install -e .[ml]
+# * Desktop application with transcription, diarization and LLM support
+pip install -e ".[ml,gui]"
 # GPU: run.ps1 / build.ps1 repair torch to 2.10+CUDA by default (cu128/cu126)
 .\run.ps1 -SkipLaunch -Fast
 
-# Development tools (linting, testing)
-pip install -e .[dev]
+# * Development tools and desktop tests
+pip install -e ".[dev,ml,gui]"
 ```
 
 ### Launch
@@ -55,7 +55,7 @@ pwsh -File run.ps1 -FastLaunch
 python -m gui.main_window
 ```
 
-On first run the application creates default settings and downloads required models automatically. If ML dependencies are missing, install them with `pip install -e .[ml]`.
+On first run the application creates default settings and downloads required models automatically. The GUI requires the `gui` extra, and local transcription requires `ml`.
 
 ## GUI
 

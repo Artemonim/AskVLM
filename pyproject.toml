@@ -9,7 +9,6 @@ description = "AI-powered speech transcription and editing toolkit"
 readme = "README.md"
 requires-python = ">=3.11,<3.12"
 dependencies = [
-    "PySide6>=6.5.0",
     "ffmpeg-python>=0.2.0",
     "pydantic>=2.0.0",
     "tqdm>=4.65.0",
@@ -31,6 +30,7 @@ include = ["core*", "gui*", "editing*", "utils*"]
 exclude = ["tests*"]
 
 [project.optional-dependencies]
+gui = ["PySide6>=6.5.0"]
 dev = [
     "ruff>=0.1.0",
     "mypy>=1.7.0",

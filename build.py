@@ -26,17 +26,28 @@ Usage examples:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
+import platform
 import re
 import subprocess
 import sys
 import time
 import threading
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple, TextIO
 import xml.etree.ElementTree as ET
-from ci_cache import CACHEABLE_TOOLS, cache_hit, clear_all_cache, compute_stage_hash, write_stage_cache
+from ci_cache import (
+    CACHEABLE_TOOLS,
+    CI_CACHE_DIR,
+    cache_hit,
+    clear_all_cache,
+    compute_stage_hash,
+    write_stage_cache,
+)
+from core.stt_pool.fsio import atomic_write_json
 from utils.downloader import check_missing_models, download_model, ensure_models_dir, load_models_config
 
 
@@ -225,6 +236,7 @@ class LocalCI:
     ) -> None:
         self.verbose = verbose
         self.json_output = json_output
+        self._path_selected = targets is not None
         self.targets = targets or DEFAULT_TARGETS
         self.fast = fast
         self.no_cache = no_cache
@@ -494,6 +506,7 @@ class LocalCI:
         return res
 
     def run(self, only: Optional[str], fix: bool) -> Dict[str, Any]:
+        start_revision = self._git_revision()
         tools = [only] if only else [
             "ruff-format", "ruff", "compile", "mypy", "pyright", "pytest", "cuda", "bandit", "pip-audit"
         ]
@@ -628,9 +641,73 @@ class LocalCI:
             pass
 
         self.results["summary"] = self._summary()
+        self._write_report(start_revision, partial=self._path_selected or only is not None)
         if not self.json_output:
             self._print_summary()
         return self.results
+
+    def _git_revision(self) -> tuple[str, str] | None:
+        """Read the commit and tree from the same HEAD object."""
+        code, out, err = self._run(
+            ["git", "show", "-s", "--no-notes", "--no-show-signature", "--format=%H %T", "HEAD"],
+        )
+        match = re.fullmatch(r"([0-9a-f]+) ([0-9a-f]+)", out.strip())
+        if code == 0 and match is not None:
+            return match[1], match[2]
+        detail = err.strip() or "missing commit or tree"
+        self._log(f"CI report has no Git revision: {detail}")
+        return None
+
+    def _write_report(self, start_revision: tuple[str, str] | None, *, partial: bool) -> None:
+        """Publish this run's CI result and Git content fingerprint atomically."""
+        python_version = platform.python_version()
+        if self.fast:
+            profile = "fast-cli" if self.cli_only else "fast"
+        else:
+            profile = "cli" if self.cli_only else "full"
+        status_code, status, status_error = self._run(
+            ["git", "--no-optional-locks", "status", "--porcelain=v1", "--untracked-files=all"],
+        )
+        dirty = status_code != 0 or bool(status)
+        if status_code != 0:
+            self._log(f"CI report cannot confirm a clean worktree: {status_error.strip()}")
+        end_revision = self._git_revision()
+        commit = tree = fingerprint = None
+        if end_revision is not None and status_code == 0:
+            commit, tree = end_revision
+            locks = sorted(
+                Path("deploy/locks").glob("*.lock.txt"), key=lambda path: path.name
+            )
+            parts = [tree, f"{sys.version_info.major}.{sys.version_info.minor}"]
+            parts.extend(
+                hashlib.sha256(path.read_bytes().replace(b"\r\n", b"\n")).hexdigest()
+                for path in locks
+            )
+            fingerprint = hashlib.sha256("\n".join(parts).encode("utf-8")).hexdigest()
+        atomic_write_json(
+            CI_CACHE_DIR / "report.json",
+            {
+                "schema_version": 1,
+                # * Consumers must require full scope. The profile describes only the fast/CLI flags.
+                "scope": "partial" if partial else "full",
+                "dirty": dirty,
+                "passed": (
+                    not partial
+                    and not dirty
+                    and tree is not None
+                    and start_revision == end_revision
+                    and self.results["summary"]["overall_status"] == "PASS"
+                ),
+                "profile": profile,
+                "generated_at_utc": datetime.now(UTC).isoformat(),
+                "git": {
+                    "head_commit": commit,
+                    "tree": tree,
+                    "tested_content_fingerprint": fingerprint,
+                },
+                "python_version": python_version,
+            },
+        )
 
     def _summary(self) -> Dict[str, Any]:
         # * Compute counts for critical failures and non-critical issues

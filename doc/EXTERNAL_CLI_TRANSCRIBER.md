@@ -98,17 +98,26 @@ Managed-супервизор игнорирует `lifecycle.supervisor_linger_s
 
 Managed Linux admission использует только **`MemAvailable`** из `/proc/meminfo` (kB → байты), без прибавления swap. Ошибка пробы означает unknown, без fallback на swap. Имена и значения бюджетов/guard сохраняются; unmanaged-проба остаётся psutil available RAM + free swap. POSIX `-12` (`ENOMEM`) — `memory_limit`. **`-9` (`SIGKILL`) требует положительной дельты `oom_kill` или `oom_group_kill` в `memory.events` именно worker cgroup** относительно baseline перед запуском/текущей попыткой; `oom`, `max` и `high` сами по себе kill не доказывают ([определения счётчиков ядра](https://docs.kernel.org/admin-guide/cgroup-v2.html#memory-interface-files)). Старые события не переносятся на следующую попытку. Evidence учитывает и гибель FFmpeg-потомка, чья ошибка дошла до супервизора. Подтверждённый memory failure использует прежние retry, фиксацию бэкенда и retire с ростом оценки один раз на воркер; Windows live raise на Linux не применяется. Запрошенные stop/cancel/timeout сохраняют свою классификацию.
 
-Unit [askvlm-external-transcriber.service](../deploy/systemd/askvlm-external-transcriber.service) использует постоянного сервисного пользователя с `HOME`, каталог проекта как `WorkingDirectory` и `.venv/bin/python`. **Пример размещения:** `/srv/askvlm` — проект, `/var/lib/askvlm` — HOME и очередь, `/var/cache/askvlm` — кэши, `/etc/askvlm/stt_pool.json` — конфигурация. Перед установкой адаптируйте пользователя и пути, включая `RequiresMountsFor`. Очередь и модели должны лежать на SSD.
+Unit [askvlm-external-transcriber.service](../deploy/systemd/askvlm-external-transcriber.service) использует постоянного сервисного пользователя и `WorkingDirectory=/`. Демон запускается из `/opt/askvlm-daemon/<SHA>`. В примере `/var/lib/askvlm` используется для `HOME` и очереди, `/var/cache/askvlm` — для кэшей, `/etc/askvlm/stt_pool.json` — для конфигурации. Разместите очередь и кэши моделей на SSD и обновите `RequiresMountsFor`, если перенесёте их.
+
+**Выбор версии демона.** Соберите каждую версию в её конечном каталоге `/opt/askvlm-daemon/<SHA>`, подставив полный SHA коммита из 40 строчных шестнадцатеричных цифр. Из этого каталога выполните `python3.11 -m venv --copies .venv` и установите зависимости из `deploy/locks/daemon-cpu.lock.txt` интерпретатором созданного окружения. При символьной ссылке на системный интерпретатор `/proc/<MainPID>/exe` указывал бы за пределы каталога версии, и контроллер бота отклонил бы демон. Запишите SHA в поле `commit` файла `askvlm-install.json` в каталоге версии. После сборки содержимое каталога должно оставаться неизменным.
+
+Для launcher требуется Python версии 3.11 или новее по пути `/usr/bin/python3`. Перед запуском службы установите launcher с владельцем root (команда ниже) и запишите `{"commit":"<SHA>","root":"/opt/askvlm-daemon/<SHA>"}` в `/etc/askvlm/active-daemon.json`. Это обычный файл, доступный службе для чтения. Файл и его каталог должны принадлежать root и разрешать запись только root. Launcher читает этот файл (путь можно задать через `ASKVLM_DAEMON_STATE`), задаёт `ASKVLM_DAEMON_COMMIT` и с тем же PID запускает `<root>/.venv/bin/python -X utf8 <root>/cli.py external-transcribe-daemon`. При отсутствии файла состояния, ошибке его формата, символьной ссылке вместо файла, отсутствии маркера установки или несовпадении коммитов запуск завершается с кодом `78`.
+
+Если ошибка в записи приводит к коду `78`, `Restart=on-failure` повторяет запуск до исчерпания лимита, после чего служба остаётся в состоянии `failed`, пока оператор не исправит запись, не выполнит `sudo systemctl reset-failed askvlm-external-transcriber.service` и не запустит службу снова.
+
+Для переключения версии атомарно замените файл состояния и выполните `sudo systemctl restart askvlm-external-transcriber.service`. Для отката так же восстановите предыдущую запись и перезапустите службу.
 
 Действия оператора на сервере:
 
-1. Создать постоянного сервисного пользователя с доступным для записи HOME, развернуть проект, установить Python 3.11, FFmpeg (`ffmpeg` и `ffprobe` в `PATH`) и CPU-зависимости ниже. Создать каталоги HOME, кэша и конфигурации с нужным владельцем; HOME, очередь и кэши доступны только сервисной учётной записи.
+1. Создать постоянного сервисного пользователя с доступным для записи HOME, установить Python 3.11 и FFmpeg (`ffmpeg` и `ffprobe` в `PATH`), подготовить каталог версии по инструкции выше. Создать каталоги HOME, кэша и конфигурации с нужным владельцем; HOME, очередь и кэши доступны только сервисной учётной записи.
 2. Скопировать [stt_pool.linux-server.example.json](../stt_pool.linux-server.example.json) по настроенному пути. Пример рассчитан на **4 vCPU / 16 ГиБ рядом с ботом и PostgreSQL**: GPU-воркеров нет, один CPU-слот на два потока, общий бюджет — два потока, диаризация явно использует два потока и тот же слот. Суммарный бюджет резервов — 6 ГиБ, guard по `MemAvailable` — 6 ГиБ, критический порог — 3 ГиБ. Настроить после замеров нагрузки. Hard cap `memory.max` каждого воркера добавляет к его резерву headroom для детей; суммарный бюджет резервов headroom не учитывает.
 3. Задать `ASKVLM_CACHE_DIR` как абсолютный путь к доступному для записи SSD-каталогу (в unit — `/var/cache/askvlm`). Это общий корень кэша GigaAM, Whisper, sherpa-диаризации и библиотек; без переменной остаётся `<project>/.cache`. ML-инициализация выводит из этого корня переменные кэшей Hugging Face, Torch, Whisper и XDG, если они не переопределены явно. Одного `HF_HOME` **недостаточно** для переноса явных путей моделей конвейера. Модели скачиваются при первом использовании; предусмотреть место, доступ к сети и timeout клиента с учётом холодной загрузки.
 4. При необходимости создать `/etc/askvlm/external-transcriber.env` с правами `0600`: он переопределяет пути очереди, конфигурации и кэшей из unit; отсутствие файла допустимо. Формат systemd — `KEY=value`, без shell `export`. Для файлового IPC у всех клиентов должны совпадать **абсолютный корень очереди** и managed-флаг. Из-за `UMask=0077` клиентам нужна та же постоянная сервисная UID либо явно настроенные ACL/права для другой UID. Супервизору нужен доступ к исходному медиа, а пути медиа должны быть видны обоим сервисам.
 5. Перед включением службы остановить detached-супервизор той же очереди либо дождаться его idle-выхода: второй супервизор завершается кодом `0` из-за блокировки очереди и не перезапускается при `Restart=on-failure`. Вручную установить адаптированный unit и включить службу. Unit бота может задать `After=` / `Requires=` на `askvlm-external-transcriber.service`; порядок запуска не доказывает готовность heartbeat — её проверяет клиент.
 
 ```powershell
+sudo install -D -o root -g root -m 0644 deploy/systemd/askvlm_daemon_launcher.py /usr/local/libexec/askvlm-daemon-launcher.py
 sudo install -m 0644 deploy/systemd/askvlm-external-transcriber.service /etc/systemd/system/askvlm-external-transcriber.service
 sudo systemd-analyze verify /etc/systemd/system/askvlm-external-transcriber.service
 sudo systemctl daemon-reload
@@ -155,6 +164,25 @@ ASKVLM_EXTERNAL_SOCKET=/run/askvlm-transcriber/transcribe.sock \
 
 На подготовленном Linux-стенде запустите CLI параллельно под двумя разными допущенными UID с разными синтетическими записями. Сверьте каждый ответ со своим входом и по служебному heartbeat убедитесь, что оба запроса прошли через один супервизор и один воркер для одного ключа модели. Клиентские UID не должны читать `v2`. Отдельно проверьте отказ `11` для UID вне списка, даже у члена группы, продолжение обработки второго клиента после разрыва первого, и что третий параллельный вызов того же допущенного UID при двух занятых сеансах ждёт `BUSY` и завершается после освобождения слота, а второй профиль остаётся работоспособным, пока первый исчерпал свой лимит UID.
 
+### Проверка Unix-сокета
+
+Запустите пробу под UID клиентской службы, чтобы проверить, может ли этот клиент подключиться к супервизору и получить байт допуска протокола v1.
+
+```bash
+python cli.py external-probe --endpoint /run/askvlm-transcriber/transcribe.sock
+```
+
+Если задана переменная `ASKVLM_EXTERNAL_SOCKET`, достаточно команды `python cli.py external-probe`. Явный `--endpoint` имеет приоритет. Проба подключается один раз, ждёт байт допуска в пределах общего таймаута в пять секунд и закрывает сокет. Она не отправляет медиа, не запускает супервизор, не создаёт файловую очередь и не загружает модели.
+
+В stdout выводится один JSON-объект в ASCII с полями `status`, `protocol_version` (1) и строкой диагностики `detail`.
+
+| Код выхода | Статус | Значение |
+| --- | --- | --- |
+| 0 | `ready` | Сервер отправил этому клиенту `READY`. |
+| 0 | `busy` | Сервер ответил `BUSY`, поскольку исчерпан лимит допуска. |
+| 11 | `unavailable` | Подключение не удалось или клиент не получил допустимый байт до дедлайна. |
+| 2 | `unavailable` | Путь сокета не задан ни опцией, ни переменной окружения. |
+
 ### Пакетные вызовы
 
 ```powershell
@@ -187,11 +215,10 @@ python cli.py external-transcribe "C:\media\call.wav" --no-daemon
 
 Для CPU-only Linux используйте установку из подраздела ниже; следующий пример относится к обычному окружению с CUDA.
 
-Сначала установите проект и ML-зависимости (Whisper + оба GigaAM-провайдера в одном extra):
+Для разработки установите проект через pip с extras. Десктопу нужен `gui`, а для локального распознавания используется `ml` (Whisper и оба провайдера GigaAM):
 
 ```powershell
-pip install -e .
-pip install -e .[ml]
+pip install -e ".[ml,gui]"
 # * run.ps1/build.ps1 по умолчанию чинят CUDA torch 2.10 (после pip с PyPI часто остаётся CPU)
 .\run.ps1 -SkipLaunch -Fast
 ```
@@ -210,15 +237,17 @@ pip install -e .[ml]
 
 ### Установка CPU-only на Linux
 
-В новом серверном venv сначала установите CPU-колёса torch/torchaudio 2.10, совместимые с `[ml]`, затем ML-extra: pip сможет использовать уже установленные CPU-сборки. Это ручные шаги оператора; systemd-сервис не устанавливает зависимости и не загружает модели заранее.
+На сервере установите зависимости с проверкой хешей из каталога `deploy/locks/` поставляемого релиза. Из корня AskVLM выполните команду для нужной роли в её окружении Python 3.11 (Linux x86-64, glibc 2.28 или новее).
 
 ```bash
-python3.11 -m venv .venv
-./.venv/bin/python -m pip install "torch==2.10.0+cpu" "torchaudio==2.10.0+cpu" --index-url https://download.pytorch.org/whl/cpu
-./.venv/bin/python -m pip install -e ".[ml]"
+# * Тонкий сокетный клиент
+python -m pip install --require-hashes -r deploy/locks/client.lock.txt
+
+# * Демон транскрипции (в своём окружении)
+python -m pip install --require-hashes -r deploy/locks/daemon-cpu.lock.txt
 ```
 
-CPU-индекс указан в [официальной инструкции PyTorch 2.10](https://pytorch.org/get-started/previous-versions/#v2100); версия соответствует ограничениям проекта. При вызове `run.ps1` / `build.ps1` в CPU-окружении обязательно задавайте штатный `-SkipEnsureCUDA`: иначе автоматический CUDA-ремонт заменит CPU-колёса. Эти обёртки пока используют Windows-структуру venv; на Linux вызывайте `.venv/bin/python` напрямую, как в примере и unit. В настройках внешней транскрипции бота выберите `--device cpu`.
+Клиентский lock-файл содержит базовые зависимости. Файл демона также включает extra `ml` и указывает pip официальные CPU-колёса PyTorch для torch и torchaudio. Обе роли запускают `cli.py` из одного релиза интерпретатором своего окружения. В настройках внешней транскрипции бота выберите `--device cpu`.
 
 ## Базовое использование
 

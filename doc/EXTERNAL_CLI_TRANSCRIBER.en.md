@@ -95,17 +95,26 @@ The [cgroup v2 no-internal-process rule](https://docs.kernel.org/admin-guide/cgr
 
 Managed Linux admission uses `/proc/meminfo` **`MemAvailable`**, converted from kB to bytes, without adding swap. A failed probe is unknown rather than a swap-based fallback. Existing budget and guard keys and values are unchanged; unmanaged systems keep the psutil available-RAM-plus-free-swap approximation. POSIX `-12` (`ENOMEM`) is `memory_limit`. **`-9` (`SIGKILL`) requires a positive `oom_kill` or `oom_group_kill` delta in that worker's `memory.events`**, relative to a baseline before its spawn or current attempt; `oom`, `max` and `high` alone do not prove a kill ([kernel counter definitions](https://docs.kernel.org/admin-guide/cgroup-v2.html#memory-interface-files)). Old counters are not reused for a later attempt. Evidence also covers a killed FFmpeg child whose error reaches the supervisor. Proven memory failures use the existing retry, backend pinning and retirement policy, growing the estimate once per worker; Linux does not use Windows live raises. Requested stop, cancellation and timeout keep their own classification.
 
-The unit [askvlm-external-transcriber.service](../deploy/systemd/askvlm-external-transcriber.service) uses a static service account, an explicit `HOME`, the checkout as `WorkingDirectory`, and its `.venv/bin/python`. Its **example layout** is `/srv/askvlm` for the checkout, `/var/lib/askvlm` for the home/queue, `/var/cache/askvlm` for caches, and `/etc/askvlm/stt_pool.json` for configuration. Adapt the account and paths before installation, including `RequiresMountsFor`. Place the queue and model caches on SSD.
+The unit [askvlm-external-transcriber.service](../deploy/systemd/askvlm-external-transcriber.service) uses a static service account and `WorkingDirectory=/`. It starts the daemon from `/opt/askvlm-daemon/<SHA>`. The example uses `/var/lib/askvlm` for `HOME` and the queue, `/var/cache/askvlm` for caches, and `/etc/askvlm/stt_pool.json` for configuration. Keep the queue and model caches on SSD and update `RequiresMountsFor` if you move them.
+
+**Daemon version selection.** Build each release in its final directory `/opt/askvlm-daemon/<SHA>`, using the full 40-character lowercase commit SHA. From that directory, run `python3.11 -m venv --copies .venv` and install `deploy/locks/daemon-cpu.lock.txt` with the new environment's Python. With a symlink to the system interpreter, `/proc/<MainPID>/exe` would resolve outside the release tree and the bot controller would reject the daemon. Write the SHA to the `commit` field of `askvlm-install.json` in the release directory and keep the completed tree immutable.
+
+The launcher requires Python 3.11 or newer at `/usr/bin/python3`. Before starting the service, install the root-owned launcher (command below) and write `{"commit":"<SHA>","root":"/opt/askvlm-daemon/<SHA>"}` to `/etc/askvlm/active-daemon.json`. Use a regular file readable by the service. Only root should own or have write access to the file and its directory. The launcher reads this file (override its path with `ASKVLM_DAEMON_STATE`), sets `ASKVLM_DAEMON_COMMIT` and executes `<root>/.venv/bin/python -X utf8 <root>/cli.py external-transcribe-daemon` under the same PID. A missing, malformed or symlinked state file, or a missing or mismatched install marker, stops startup with exit code `78`.
+
+If a malformed record causes exit `78`, `Restart=on-failure` retries up to the start limit, then the unit stays failed until the operator fixes the record, runs `sudo systemctl reset-failed askvlm-external-transcriber.service` and starts the service again.
+
+To switch releases, atomically replace the state file and run `sudo systemctl restart askvlm-external-transcriber.service`. To roll back, restore the previous record the same way and restart the service.
 
 Server setup, performed by the operator:
 
-1. Create a static service account with a writable home, deploy the checkout, and install Python 3.11, FFmpeg (`ffmpeg` and `ffprobe` on `PATH`) and the CPU dependencies below. Create the home, cache and configuration directories with appropriate ownership; keep the home, queue and caches private to the service identity.
+1. Create a static service account with a writable home, install Python 3.11 and FFmpeg (`ffmpeg` and `ffprobe` on `PATH`), and prepare the versioned install described above. Create the home, cache and configuration directories with appropriate ownership; keep the home, queue and caches private to the service identity.
 2. Copy [stt_pool.linux-server.example.json](../stt_pool.linux-server.example.json) to the configured path. This starting point for **4 vCPU / 16 GiB shared with the bot and PostgreSQL** has zero GPU workers, one CPU slot with two threads, a two-thread pool budget and explicit two-thread diarization. Transcription and diarization share that one slot. The combined reservation budget is 6 GiB, with a 6 GiB `MemAvailable` guard and a 3 GiB critical threshold; tune after measuring server workloads. The per-worker hard `memory.max` cap includes child headroom on top of that worker's reservation; the combined reservation budget does not include the headroom.
 3. Set `ASKVLM_CACHE_DIR` to an absolute, writable SSD directory (the unit uses `/var/cache/askvlm`). It selects the shared cache root for GigaAM, Whisper, sherpa diarization and vendor caches; without it, the default remains `<project>/.cache`. ML setup derives Hugging Face, Torch, Whisper and XDG cache variables from this root unless explicitly overridden. `HF_HOME` alone does **not** relocate the pipelines' explicit model paths. Models download on first use; provision disk space and outbound access, and calibrate the client's timeout for a cold model load.
 4. Optionally create `/etc/askvlm/external-transcriber.env` (mode `0600`) to override the unit's queue, configuration or cache environment. It uses systemd `KEY=value` syntax, without shell `export`; a missing file is allowed. For filesystem IPC, give all clients the **same absolute queue root** and the managed flag. With `UMask=0077`, run clients under the same static service UID, or deliberately configure filesystem ACLs and permissions for a different UID. The supervisor must also be able to read the clients' input media; keep shared media paths visible to both services.
 5. Stop any detached supervisor serving the same queue, or let it idle out, before enabling the adapted unit: a second supervisor exits with code `0` because of the queue lock and is not restarted by `Restart=on-failure`. Install the unit and enable it manually. The bot unit can order and depend on `askvlm-external-transcriber.service` through `After=` / `Requires=`; ordering does not prove heartbeat readiness, which the client checks itself.
 
 ```powershell
+sudo install -D -o root -g root -m 0644 deploy/systemd/askvlm_daemon_launcher.py /usr/local/libexec/askvlm-daemon-launcher.py
 sudo install -m 0644 deploy/systemd/askvlm-external-transcriber.service /etc/systemd/system/askvlm-external-transcriber.service
 sudo systemd-analyze verify /etc/systemd/system/askvlm-external-transcriber.service
 sudo systemctl daemon-reload
@@ -152,6 +161,25 @@ A disconnected or expired call requests cancellation of its outstanding jobs and
 
 On a prepared Linux host, run the real CLI concurrently as two allowed UIDs with different synthetic recordings. Check that each response belongs to its input and that the service heartbeat shows one supervisor and one worker for the shared model key. Confirm that neither client can read `v2`, that a group member outside the UID allowlist receives exit `11`, that the second client completes even if the first disconnects, and that a third parallel call of the same allowed UID waits on `BUSY` while two sessions are occupied and finishes after a slot frees, while the other profile remains usable when the first has exhausted its per-UID cap.
 
+### Probe the Unix socket
+
+Run the probe under the client service's UID to check whether that client can reach the supervisor and receive its protocol v1 admission byte.
+
+```bash
+python cli.py external-probe --endpoint /run/askvlm-transcriber/transcribe.sock
+```
+
+With `ASKVLM_EXTERNAL_SOCKET` set, run `python cli.py external-probe` without arguments. An explicit `--endpoint` takes precedence. The probe connects once, waits up to five seconds for the prelude and closes the socket. It sends no media, starts no supervisor, creates no file queue and loads no model.
+
+Stdout contains one ASCII JSON object with `status`, `protocol_version` (1) and a diagnostic `detail` string.
+
+| Exit code | Status | Meaning |
+| --- | --- | --- |
+| 0 | `ready` | The server sent `READY` to this client. |
+| 0 | `busy` | The server responded with `BUSY` because its admission limit was reached. |
+| 11 | `unavailable` | The connection failed or the client received no valid prelude before the deadline. |
+| 2 | `unavailable` | No endpoint was supplied by option or environment. |
+
 ### Batch calls
 
 ```powershell
@@ -184,11 +212,10 @@ python cli.py external-transcribe "C:\media\call.wav" --no-daemon
 
 For CPU-only Linux use the subsection below; the following example is for the usual CUDA environment.
 
-First install the project and ML dependencies (Whisper + both GigaAM providers share one extra):
+Contributors install the project with pip extras. The desktop uses `gui`, and local inference uses `ml` (Whisper and both GigaAM providers):
 
 ```powershell
-pip install -e .
-pip install -e .[ml]
+pip install -e ".[ml,gui]"
 # * run.ps1/build.ps1 repair CUDA torch 2.10 by default (bare pip often leaves a CPU wheel)
 .\run.ps1 -SkipLaunch -Fast
 ```
@@ -201,15 +228,17 @@ Do not install `torch` from PyPI on top of a CUDA build without a follow-up `run
 
 ### CPU-only Linux installation
 
-In a fresh server venv, install the project's compatible torch/torchaudio 2.10 CPU wheels **before** the ML extra, so pip can reuse them. These commands are operator setup instructions; the systemd service does not install dependencies or preload models.
+For the server, install the hashed dependencies from the matching release's `deploy/locks/` directory. Run the appropriate command from the AskVLM checkout in each role's Python 3.11 environment (x86-64 Linux, glibc 2.28 or later).
 
 ```bash
-python3.11 -m venv .venv
-./.venv/bin/python -m pip install "torch==2.10.0+cpu" "torchaudio==2.10.0+cpu" --index-url https://download.pytorch.org/whl/cpu
-./.venv/bin/python -m pip install -e ".[ml]"
+# * Thin socket client
+python -m pip install --require-hashes -r deploy/locks/client.lock.txt
+
+# * Transcription daemon (run in its own environment)
+python -m pip install --require-hashes -r deploy/locks/daemon-cpu.lock.txt
 ```
 
-The CPU index follows the [official PyTorch 2.10 installation instructions](https://pytorch.org/get-started/previous-versions/#v2100); the version matches this project's `[ml]` constraints. On a CPU-only environment always pass the existing `-SkipEnsureCUDA` flag when invoking `run.ps1` or `build.ps1`, since their default CUDA repair replaces CPU wheels. Those wrappers currently use the Windows venv layout; on Linux invoke `.venv/bin/python` directly as above and in the unit. Use `--device cpu` in the bot's external transcription calls.
+The client lock contains the base dependencies. The daemon lock also includes the `ml` extra and points pip to the official PyTorch CPU wheels for torch and torchaudio. Both roles run `cli.py` from the same release using their environment's Python. Use `--device cpu` in the bot's external transcription calls.
 
 If using a virtual environment on Windows:
 

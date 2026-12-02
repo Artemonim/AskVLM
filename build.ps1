@@ -43,11 +43,11 @@ function Show-Help {
     Write-Host "  -Fast             Skip slow and heavy ML tests (pytest)"
     Write-Host "  -Cli              Run only tests that do not need the Qt GUI (pytest -m 'not gui'); combines with -Fast"
     Write-Host "  -TestWorkers <N>  pytest-xdist worker count: 0 (in-process, no workers), positive integer or 'auto' (default: 3 from pyproject.toml)"
-    Write-Host "  -SkipEnsureML     Skip auto-install of .[ml] (default: ensure ML deps)"
+    Write-Host "  -SkipEnsureML     Skip auto-install of .[ml,gui] (default: ensure desktop deps)"
     Write-Host "  -SkipEnsureCUDA   Skip torch 2.10 CUDA repair (default: ensure CUDA stack)"
     Write-Host "  -Help             Show this help"
     Write-Host ""
-    Write-Host "By default this script installs missing .[ml] deps and repairs torch to 2.10+CUDA (cu128/cu126)." -ForegroundColor Yellow
+    Write-Host "By default this script installs missing .[ml,gui] deps and repairs torch to 2.10+CUDA (cu128/cu126)." -ForegroundColor Yellow
     Write-Host "Coverage gates: FAIL <65%, WARN <75% (applied post-pytest)" -ForegroundColor Yellow
     Write-Host ""
     Write-Host "Examples:"
@@ -148,17 +148,17 @@ $doEnsureCUDA = -not $SkipEnsureCUDA
 if ($EnsureML) { $doEnsureML = $true }
 if ($EnsureCUDA) { $doEnsureCUDA = $true }
 
-# Ensure ML deps exist (default on)
+# * The desktop checks and launcher use both the ML and GUI extras.
 if ($doEnsureML) {
     try {
         # * whisperx PyPI package is optional (alignment); WhisperXWrapper uses faster-whisper.
         $needMl = (-not (Test-Module numpy)) -or (-not (Test-Module torch)) -or (-not (Test-Module whisper)) -or (-not (Test-Module faster_whisper)) -or (-not (Test-Module pyannote.audio)) -or (-not (Test-Module transformers)) -or (-not (Test-Module sentencepiece)) -or (-not (Test-Module hydra)) -or (-not (Test-Module omegaconf)) -or (-not (Test-Module sherpa_onnx))
-        if ($needMl) {
-            Write-Host "Installing ML dependencies (extras: ml)..." -ForegroundColor Yellow
+        if ($needMl -or (-not (Test-Module PySide6))) {
+            Write-Host "Installing desktop dependencies (ML and GUI)..." -ForegroundColor Yellow
             try { python -m pip install -q -U pip wheel setuptools } catch {}
             # * numpy<2 for pyannote compatibility
             try { python -m pip install -q --only-binary=:all: "numpy<2.0" } catch {}
-            python -m pip install -q -e .[ml]
+            python -m pip install -q -e ".[ml,gui]"
         }
         if (-not (Test-NumpyV1)) {
             try { python -m pip install -q --only-binary=:all: "numpy<2.0" } catch {}

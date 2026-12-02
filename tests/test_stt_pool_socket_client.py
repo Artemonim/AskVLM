@@ -6,8 +6,10 @@ import errno
 import json
 import os
 import subprocess
+import sys
 from collections import deque
 from dataclasses import dataclass, field
+from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
 
@@ -15,18 +17,18 @@ import pytest
 from typer.testing import CliRunner
 
 import cli
-from core.stt_pool import socket_client, socket_protocol
+from core.stt_pool import protocol_probe, socket_client, socket_protocol
 from tests.cli_structured_support import LocalModels
 from tests.stt_pool_client_support import PolicyClock
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
-    from pathlib import Path
     from typing import Self
 
 pytestmark = pytest.mark.integration
 
 _RUNNER = CliRunner()
+_CLI = Path(__file__).resolve().parents[1] / "cli.py"
 _READY = b"\x01"
 _BUSY = b"\x02"
 
@@ -73,7 +75,7 @@ class _Stream:
         assert address == str(self.script.endpoint)
         self.script.clock.sleep(self.connect_seconds)
         if self.connect_errno is not None:
-            raise OSError(self.connect_errno, "scripted connect failure")
+            raise OSError(self.connect_errno, "Сокет недоступен")
         self.connected = True
 
     def settimeout(self, _seconds: float) -> None:
@@ -135,13 +137,11 @@ def transport(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> _SocketScript:
     monkeypatch.setenv("ASKVLM_EXTERNAL_SOCKET", str(script.endpoint))
     monkeypatch.setenv("ASKVLM_EXTERNAL_QUEUE_DIR", str(script.queue))
     monkeypatch.delenv("ASKVLM_EXTERNAL_SUPERVISOR_MANAGED", raising=False)
-    monkeypatch.setattr(
-        socket_client,
-        "socket",
-        SimpleNamespace(AF_UNIX=1, SOCK_STREAM=1, socket=script.socket),
-    )
+    kernel = SimpleNamespace(AF_UNIX=1, SOCK_STREAM=1, socket=script.socket)
     clock = SimpleNamespace(monotonic=script.clock, sleep=script.clock.sleep)
-    monkeypatch.setattr(socket_client, "time", clock)
+    for module in (socket_client, protocol_probe):
+        monkeypatch.setattr(module, "socket", kernel)
+        monkeypatch.setattr(module, "time", clock)
     monkeypatch.setattr(socket_protocol, "time", clock)
     monkeypatch.setattr(os, "urandom", lambda n: bytes(n))
 
@@ -152,6 +152,96 @@ def transport(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> _SocketScript:
 
     monkeypatch.setattr(subprocess.Popen, "__init__", refuse_process)
     return script
+
+
+def _assert_probe_json(stdout: str, status: str) -> None:
+    """Validate the probe's machine-readable response."""
+    assert stdout.isascii()
+    record = json.loads(stdout)
+    assert record["status"] == status
+    assert record["protocol_version"] == 1
+    assert isinstance(record["detail"], str)
+    assert record["detail"]
+
+
+@pytest.mark.parametrize(
+    ("prelude", "status", "explicit"),
+    [
+        pytest.param(_READY, "ready", False, id="ready-from-environment"),
+        pytest.param(_BUSY, "busy", True, id="busy-from-explicit-endpoint"),
+    ],
+)
+def test_probe_reports_admission_without_submitting(
+    transport: _SocketScript,
+    monkeypatch: pytest.MonkeyPatch,
+    prelude: bytes,
+    status: str,
+    *,
+    explicit: bool,
+) -> None:
+    """Catch BUSY treated as an outage, a lost endpoint override, or an upload."""
+    transport.upcoming.append(_Stream(prelude))
+    options = ["external-probe"]
+    if explicit:
+        other = transport.endpoint.with_name("other.sock")
+        monkeypatch.setenv("ASKVLM_EXTERNAL_SOCKET", str(other))
+        options.extend(["--endpoint", str(transport.endpoint)])
+
+    result = _RUNNER.invoke(cli.app, options)
+
+    assert result.exit_code == 0, result.output
+    _assert_probe_json(result.stdout, status)
+    assert len(transport.opened) == 1
+    transport.assert_no_upload()
+
+
+@pytest.mark.parametrize(
+    "code",
+    [errno.ENOENT, errno.ECONNREFUSED, None],
+    ids=["missing-socket", "refused", "closed-before-admission"],
+)
+def test_probe_reports_unavailable_without_starting_a_daemon(
+    transport: _SocketScript, code: int | None
+) -> None:
+    """Catch false readiness, local fallback, or non-ASCII error responses."""
+    transport.upcoming.append(_Stream(connect_errno=code))
+
+    result = _RUNNER.invoke(cli.app, ["external-probe"])
+
+    assert result.exit_code == 11, result.output
+    _assert_probe_json(result.stdout, "unavailable")
+    assert len(transport.opened) == 1
+    transport.assert_no_upload()
+
+
+def test_probe_without_endpoint_exits_two_in_a_thin_process(tmp_path: Path) -> None:
+    """Catch missing configuration reported as an outage or eager ML/Qt imports."""
+    environment = os.environ.copy()
+    environment.pop("ASKVLM_EXTERNAL_SOCKET", None)
+    queue = tmp_path / "queue"
+    cache = tmp_path / "model-cache"
+    environment["ASKVLM_EXTERNAL_QUEUE_DIR"] = str(queue)
+    environment["ASKVLM_CACHE_DIR"] = str(cache)
+    result = subprocess.run(  # noqa: S603 - trusted interpreter and fixed CLI arguments
+        [sys.executable, "-B", "-X", "importtime", str(_CLI), "external-probe"],
+        cwd=tmp_path,
+        env=environment,
+        capture_output=True,
+        check=False,
+        timeout=15,
+    )
+
+    assert result.returncode == 2, (result.stdout, result.stderr[-2048:])
+    _assert_probe_json(result.stdout.decode("ascii"), "unavailable")
+    imports = {
+        line.rsplit(b"|", 1)[-1].strip().split(b".", 1)[0]
+        for line in result.stderr.splitlines()[1:]
+        if line.startswith(b"import time:")
+    }
+    assert imports
+    assert imports.isdisjoint({b"torch", b"PySide6"})
+    assert not queue.exists()
+    assert not cache.exists()
 
 
 @pytest.fixture
